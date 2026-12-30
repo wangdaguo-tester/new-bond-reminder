@@ -645,9 +645,10 @@ def _bjt(*args):
     return datetime(*args, tzinfo=trigger_status.BJT)
 
 
-def _run(created_at, conclusion="success", status="completed", html_url=None):
+def _run(created_at, conclusion="success", status="completed", html_url=None,
+         event="repository_dispatch"):
     return {"created_at": created_at, "conclusion": conclusion, "status": status,
-            "html_url": html_url}
+            "html_url": html_url, "event": event}
 
 
 def _patch_runs(payload):
@@ -836,6 +837,116 @@ def test_evaluate_primary_run_url_is_none_when_field_missing():
 
     assert verdict.status == trigger_status.PRIMARY_FAILED
     assert verdict.run_url is None
+
+
+def _patch_runs_routed(route):
+    """按请求路由假响应。route(url, params) 返回 payload;返回 Exception 实例则抛出。"""
+    original = trigger_status.requests.get
+
+    def fake_get(url, **kwargs):
+        params = kwargs.get("params") or {}
+        result = route(url, params)
+        if isinstance(result, Exception):
+            raise result
+        return _FakeResp(result)
+
+    trigger_status.requests.get = fake_get
+    return lambda: setattr(trigger_status.requests, "get", original)
+
+
+def test_check_primary_ok_when_filtered_list_misses_today_run():
+    """2026-12-30 事故:仓库级 event=repository_dispatch 列表偶发查不到今天的成功记录,
+    但按 workflow 维度能查到 —— 不能把"列表没返回"误判成"链没触发"。"""
+    def route(url, params):
+        if "/workflows/schedule.yml/runs" in url:
+            return {"workflow_runs": [_run("2026-12-30T00:58:00Z")]}
+        if params.get("event") == "repository_dispatch":
+            return {"workflow_runs": [_run("2026-12-29T00:58:00Z")]}
+        return {"workflow_runs": [_run("2026-12-29T08:27:31Z", event="schedule")]}
+
+    restore = _patch_runs_routed(route)
+    try:
+        status = trigger_status.check_primary_today(now=_bjt(2026, 12, 30, 15, 49),
+                                                    repo="owner/repo", token="")
+    finally:
+        restore()
+
+    assert status == trigger_status.PRIMARY_OK
+
+
+def test_check_primary_ok_when_unfiltered_list_has_today_dispatch_run():
+    """带 event 过滤的仓库级列表滞后时,未过滤列表里仍能看到今天的 dispatch 运行。"""
+    def route(url, params):
+        if "/workflows/schedule.yml/runs" in url:
+            return {"workflow_runs": []}
+        if params.get("event") == "repository_dispatch":
+            return {"workflow_runs": [_run("2026-12-29T00:58:00Z")]}
+        return {"workflow_runs": [
+            _run("2026-12-30T07:49:35Z", event="schedule"),
+            _run("2026-12-30T00:58:00Z"),
+        ]}
+
+    restore = _patch_runs_routed(route)
+    try:
+        status = trigger_status.check_primary_today(now=_bjt(2026, 12, 30, 15, 49),
+                                                    repo="owner/repo", token="")
+    finally:
+        restore()
+
+    assert status == trigger_status.PRIMARY_OK
+
+
+def test_check_primary_missing_when_fallback_only_sees_schedule_runs():
+    """兜底数据源里今天的 schedule 运行不能冒充主链(repository_dispatch)。"""
+    def route(url, params):
+        if params.get("event") == "repository_dispatch":
+            return {"workflow_runs": [_run("2026-12-29T00:58:00Z")]}
+        return {"workflow_runs": [_run("2026-12-30T00:58:00Z", event="schedule")]}
+
+    restore = _patch_runs_routed(route)
+    try:
+        status = trigger_status.check_primary_today(now=_bjt(2026, 12, 30, 15, 49),
+                                                    repo="owner/repo", token="")
+    finally:
+        restore()
+
+    assert status == trigger_status.PRIMARY_MISSING
+
+
+def test_check_primary_ok_when_primary_failed_but_fallback_has_success():
+    """主列表说今天全失败,但另一个数据源显示今天有成功记录 → OK(不误报失败)。"""
+    def route(url, params):
+        if "/workflows/schedule.yml/runs" in url:
+            return {"workflow_runs": [_run("2026-12-30T00:58:00Z")]}
+        if params.get("event") == "repository_dispatch":
+            return {"workflow_runs": [_run("2026-12-30T00:58:00Z", conclusion="failure")]}
+        return {"workflow_runs": []}
+
+    restore = _patch_runs_routed(route)
+    try:
+        status = trigger_status.check_primary_today(now=_bjt(2026, 12, 30, 15, 49),
+                                                    repo="owner/repo", token="")
+    finally:
+        restore()
+
+    assert status == trigger_status.PRIMARY_OK
+
+
+def test_check_primary_missing_when_fallback_sources_error():
+    """交叉核验的接口挂了不应把已拿到的判定升级成 UNKNOWN,仍按主列表结果返回。"""
+    def route(url, params):
+        if "/workflows/" in url or "event" not in params:
+            raise trigger_status.requests.RequestException("secondary down")
+        return {"workflow_runs": [_run("2026-12-29T00:58:00Z")]}
+
+    restore = _patch_runs_routed(route)
+    try:
+        status = trigger_status.check_primary_today(now=_bjt(2026, 12, 30, 15, 49),
+                                                    repo="owner/repo", token="")
+    finally:
+        restore()
+
+    assert status == trigger_status.PRIMARY_MISSING
 
 
 def test_trigger_status_exit_code_is_zero_only_when_ok():

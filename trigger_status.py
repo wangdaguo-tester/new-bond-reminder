@@ -23,6 +23,8 @@ PRIMARY_UNKNOWN = "unknown"  # 查询本身失败,无法判断
 
 _API = "https://api.github.com"
 _PER_PAGE = 30
+#: 主链 workflow 文件名,交叉核验时按 workflow 维度再查一次
+_PRIMARY_WORKFLOW_FILE = "schedule.yml"
 
 #: 状态 + 今天最近一次运行的链接(没有今天运行或该字段缺失时为 None)
 PrimaryVerdict = namedtuple("PrimaryVerdict", ["status", "run_url"])
@@ -37,6 +39,63 @@ def _to_bjt(value):
     except ValueError:
         return None
     return parsed.replace(tzinfo=timezone.utc).astimezone(BJT)
+
+
+def _fetch_runs(url, headers, params, timeout, label):
+    """请求一个 runs 列表接口,返回 workflow_runs 列表;失败返回 None。
+
+    label 只用于日志,说明是哪个数据源。
+    """
+    try:
+        resp = requests.get(url, headers=headers, params=params, timeout=timeout)
+        resp.raise_for_status()
+        data = resp.json()
+    except requests.exceptions.RequestException as e:
+        print(f"[WARN] 查询主链运行记录失败({label}): {e}")
+        return None
+    except ValueError as e:
+        print(f"[WARN] 主链运行记录不是合法 JSON({label}): {e}")
+        return None
+
+    runs = data.get("workflow_runs") if isinstance(data, dict) else None
+    if not isinstance(runs, list):
+        print(f"[WARN] 主链运行记录结构异常({label}): {str(data)[:200]}")
+        return None
+    return runs
+
+
+def _today_runs(runs, today, require_event=None):
+    """筛出指定北京日期的运行记录。
+
+    require_event 非 None 时只保留 event 字段完全匹配的记录 —— 未加
+    event 过滤的数据源里混有 schedule(兜底链/看门狗)等运行,不能拿来冒充主链。
+    """
+    out = []
+    for run in runs:
+        if not isinstance(run, dict):
+            continue
+        if require_event is not None and run.get("event") != require_event:
+            continue
+        created = _to_bjt(run.get("created_at"))
+        if created is not None and created.date() == today:
+            out.append(run)
+    return out
+
+
+def _verdict_of(today_runs):
+    """由今天的运行记录得出 PrimaryVerdict。"""
+    if not today_runs:
+        return PrimaryVerdict(PRIMARY_MISSING, None)
+
+    run_url = today_runs[0].get("html_url")
+    if not isinstance(run_url, str) or not run_url:
+        run_url = None
+
+    for run in today_runs:
+        if run.get("status") != "completed" or run.get("conclusion") == "success":
+            return PrimaryVerdict(PRIMARY_OK, run_url)
+
+    return PrimaryVerdict(PRIMARY_FAILED, run_url)
 
 
 def evaluate_primary_today(now=None, repo=None, token=None, timeout=30):
@@ -54,6 +113,12 @@ def evaluate_primary_today(now=None, repo=None, token=None, timeout=30):
     直接链到日志;今天没有运行、或该字段缺失时是 None。
 
     "今天"按北京时间算:UTC 16:00 已经是北京的次日 00:00。
+
+    非 OK 时还会做交叉核验:2026-12-30 看门狗 15:49 拿到的仓库级列表里
+    看不到 08:58 已成功的运行(12 分钟后的兜底链同样查询却能看到),导致
+    误报"触发链没生效"。所以再换两个视角(不过滤 event 的仓库级列表、
+    按 workflow 维度的列表)各查一次,任一查到今天的 repository_dispatch
+    运行就采信 —— 避免把"列表一度没返回"误判成"链没触发"。
     """
     repo = repo or os.getenv("GITHUB_REPOSITORY")
     if not repo:
@@ -72,47 +137,50 @@ def evaluate_primary_today(now=None, repo=None, token=None, timeout=30):
     if token:
         headers["Authorization"] = f"Bearer {token}"
 
-    try:
-        resp = requests.get(
+    runs = _fetch_runs(
+        f"{_API}/repos/{repo}/actions/runs",
+        headers,
+        {"event": "repository_dispatch", "per_page": _PER_PAGE},
+        timeout,
+        "仓库级 event=repository_dispatch",
+    )
+    if runs is None:
+        return PrimaryVerdict(PRIMARY_UNKNOWN, None)
+
+    today_runs = _today_runs(runs, today)
+    verdict = _verdict_of(today_runs)
+    if verdict.status == PRIMARY_OK:
+        return verdict
+
+    # 非 OK:交叉核验,防止列表一时滞后/漏返回造成误判
+    print(f"[INFO] 主列表判定为 {verdict.status}(共 {len(runs)} 条),开始交叉核验")
+    combined = list(today_runs)
+    extra_sources = (
+        (
+            "仓库全部运行列表",
             f"{_API}/repos/{repo}/actions/runs",
-            headers=headers,
-            params={"event": "repository_dispatch", "per_page": _PER_PAGE},
-            timeout=timeout,
-        )
-        resp.raise_for_status()
-        data = resp.json()
-    except requests.exceptions.RequestException as e:
-        print(f"[WARN] 查询主链运行记录失败: {e}")
-        return PrimaryVerdict(PRIMARY_UNKNOWN, None)
-    except ValueError as e:
-        print(f"[WARN] 主链运行记录不是合法 JSON: {e}")
-        return PrimaryVerdict(PRIMARY_UNKNOWN, None)
-
-    runs = data.get("workflow_runs") if isinstance(data, dict) else None
-    if not isinstance(runs, list):
-        print(f"[WARN] 主链运行记录结构异常: {str(data)[:200]}")
-        return PrimaryVerdict(PRIMARY_UNKNOWN, None)
-
-    today_runs = []
-    for run in runs:
-        if not isinstance(run, dict):
+            {"per_page": _PER_PAGE},
+        ),
+        (
+            f"workflow {_PRIMARY_WORKFLOW_FILE} 运行列表",
+            f"{_API}/repos/{repo}/actions/workflows/{_PRIMARY_WORKFLOW_FILE}/runs",
+            {"event": "repository_dispatch", "per_page": _PER_PAGE},
+        ),
+    )
+    for label, url, params in extra_sources:
+        extra = _fetch_runs(url, headers, params, timeout, label)
+        if extra is None:
             continue
-        created = _to_bjt(run.get("created_at"))
-        if created is not None and created.date() == today:
-            today_runs.append(run)
+        found = _today_runs(extra, today, require_event="repository_dispatch")
+        if not found:
+            continue
+        print(f"[WARN] 从{label}交叉核验到 {len(found)} 条今天的运行记录(主列表可能滞后)")
+        combined.extend(found)
+        verdict = _verdict_of(combined)
+        if verdict.status == PRIMARY_OK:
+            return verdict
 
-    if not today_runs:
-        return PrimaryVerdict(PRIMARY_MISSING, None)
-
-    run_url = today_runs[0].get("html_url")
-    if not isinstance(run_url, str) or not run_url:
-        run_url = None
-
-    for run in today_runs:
-        if run.get("status") != "completed" or run.get("conclusion") == "success":
-            return PrimaryVerdict(PRIMARY_OK, run_url)
-
-    return PrimaryVerdict(PRIMARY_FAILED, run_url)
+    return verdict
 
 
 def check_primary_today(now=None, repo=None, token=None, timeout=30):
